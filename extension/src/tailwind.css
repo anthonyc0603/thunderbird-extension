@@ -1,0 +1,85 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Custom components for Thunderbird UI */
+@layer components {
+  .ask-panel {
+    @apply flex flex-col h-full bg-white;
+  }
+
+  .ask-sticky-header {
+    @apply sticky top-0 z-10 bg-white border-b border-gray-200;
+  }
+
+  .ask-content-area {
+    @apply flex-1 overflow-y-auto;
+  }
+
+  .timeline-item {
+    @apply flex gap-3 p-3 border-b border-gray-100 last:border-b-0;
+  }
+
+  .timeline-icon {
+    @apply flex-shrink-0 w-6 h-6 flex items-center justify-center;
+  }
+
+  .timeline-icon.waiting {
+    @apply border-2 border-blue-500 rounded-full animate-spin;
+  }
+
+  .timeline-icon.done {
+    @apply text-green-600;
+  }
+
+  .ask-final-answer {
+    @apply px-4 py-3 text-sm;
+  }
+
+  .markdown-content {
+    @apply text-sm leading-relaxed space-y-2;
+  }
+
+  .markdown-content h1,
+  .markdown-content h2,
+  .markdown-content h3 {
+    @apply font-semibold mt-3 mb-2;
+  }
+
+  .markdown-content h1 {
+    @apply text-base;
+  }
+
+  .markdown-content h2 {
+    @apply text-sm;
+  }
+
+  .markdown-content h3 {
+    @apply text-sm;
+  }
+
+  .markdown-content p {
+    @apply mb-2;
+  }
+
+  .markdown-content ul,
+  .markdown-content ol {
+    @apply ml-4 mb-2;
+  }
+
+  .markdown-content li {
+    @apply mb-1;
+  }
+
+  .markdown-content code {
+    @apply bg-gray-100 px-1.5 py-0.5 rounded font-mono text-xs;
+  }
+
+  .markdown-content pre {
+    @apply bg-gray-100 p-2 rounded overflow-x-auto mb-2;
+  }
+
+  .markdown-content a {
+    @apply text-blue-600 hover:underline;
+  }
+}

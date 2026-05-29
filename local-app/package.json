@@ -1,0 +1,17 @@
+{
+  "name": "ai-companion-local-app",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local Express + WebSocket bridge for Thunderbird AI Companion",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^12.9.0",
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "minisearch": "^7.2.0",
+    "ws": "^8.18.0"
+  }
+}

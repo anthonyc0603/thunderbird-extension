@@ -1,0 +1,31 @@
+{
+  "manifest_version": 2,
+  "name": "Thunderbird AI Companion",
+  "description": "Bare-bones Thunderbird extension with AI Companion and Document Vault.",
+  "version": "0.0.4",
+  "applications": {
+    "gecko": {
+      "id": "ai-companion@local.dev",
+      "strict_min_version": "115.0"
+    }
+  },
+  "icons": {
+    "32": "icons/robot-space.svg"
+  },
+  "permissions": [
+    "storage",
+    "accountsRead",
+    "messagesRead",
+    "messagesDelete",
+    "nativeMessaging",
+    "http://localhost/*",
+    "http://127.0.0.1/*",
+    "ws://localhost/*",
+    "ws://127.0.0.1/*"
+  ],
+  "background": {
+    "scripts": [
+      "background.js"
+    ]
+  }
+}
