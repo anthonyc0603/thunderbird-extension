@@ -1,0 +1,3 @@
+[submodule "local-app/vendor/cassia-document-pipeline"]
+	path = local-app/vendor/cassia-document-pipeline
+	url = https://github.com/Cassia-dev/cassia-document-pipeline
