@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "Thunderbird AI Companion",
-  "description": "Bare-bones Thunderbird extension with AI Companion and Document Vault.",
-  "version": "0.0.4",
+  "description": "Classifies incoming email via the emailworker server, removes unsolicited messages and uploads the rest.",
+  "version": "0.1.0",
   "applications": {
     "gecko": {
       "id": "ai-companion@local.dev",
@@ -17,11 +17,7 @@
     "accountsRead",
     "messagesRead",
     "messagesDelete",
-    "nativeMessaging",
-    "http://localhost/*",
-    "http://127.0.0.1/*",
-    "ws://localhost/*",
-    "ws://127.0.0.1/*"
+    "https://emailworker.kurnal.ai/*"
   ],
   "background": {
     "scripts": [

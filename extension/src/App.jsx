@@ -1,22 +1,16 @@
 import { useState } from 'react'
-import { MessageCircle, Settings, Bug, Mail, Zap } from 'lucide-react'
+import { Settings, Zap } from 'lucide-react'
 
 // Tab components
-import AskTab from './tabs/AskTab'
 import ActionsTab from './tabs/ActionsTab'
 import SettingsTab from './tabs/SettingsTab'
-import DebugTab from './tabs/DebugTab'
-import SetlTab from './tabs/SetlTab'
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState('ask')
+  const [activeTab, setActiveTab] = useState('actions')
 
   const tabs = [
-    { id: 'ask', label: 'Ask', icon: MessageCircle, component: AskTab },
     { id: 'actions', label: 'Actions', icon: Zap, component: ActionsTab },
     { id: 'settings', label: 'Settings', icon: Settings, component: SettingsTab },
-    { id: 'debug', label: 'Debug', icon: Bug, component: DebugTab },
-    { id: 'setl', label: 'SETL', icon: Mail, component: SetlTab },
   ]
 
   return (

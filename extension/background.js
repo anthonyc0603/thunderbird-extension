@@ -4,6 +4,8 @@ const SPACE_URL = 'dist/index.html';
 const SPACE_ICON = 'icons/robot-space.svg';
 const SPACE_ICON_LIGHT = 'icons/robot-space-light.svg';
 
+const DEFAULT_SERVER_URL = 'https://emailworker.kurnal.ai';
+
 const spaceButtonProperties = {
   title: SPACE_TITLE,
   defaultIcons: {
@@ -24,46 +26,109 @@ const spaceButtonProperties = {
   ],
 };
 
-const EMAIL_RESULT_LIMIT = 50;
+/* ------------------------------------------------------------------ */
+/* Remote emailworker API                                              */
+/* ------------------------------------------------------------------ */
 
-async function collectTargetFolders() {
-  if (!messenger.accounts || typeof messenger.accounts.list !== 'function') {
-    throw new Error('Thunderbird accounts API is unavailable.');
+async function getServerSettings() {
+  const saved = await messenger.storage.local.get([
+    'serverUrl',
+    'serverUsername',
+    'serverPassword',
+    'deleteUnsolicited',
+    'unsolicitedHints',
+  ]);
+  return {
+    serverUrl: String(saved?.serverUrl || DEFAULT_SERVER_URL).trim().replace(/\/+$/, ''),
+    serverUsername: String(saved?.serverUsername || '').trim(),
+    serverPassword: String(saved?.serverPassword || ''),
+    deleteUnsolicited: Boolean(saved?.deleteUnsolicited),
+    unsolicitedHints: Array.isArray(saved?.unsolicitedHints) ? saved.unsolicitedHints : [],
+  };
+}
+
+async function serverPost(path, body) {
+  const { serverUrl, serverUsername, serverPassword } = await getServerSettings();
+  if (!serverUsername || !serverPassword) {
+    throw new Error('Server credentials are not configured (see Settings tab)');
   }
 
-  const accounts = await messenger.accounts.list();
+  const resp = await fetch(`${serverUrl}${path}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': `Basic ${btoa(`${serverUsername}:${serverPassword}`)}`,
+    },
+    body: JSON.stringify(body),
+  });
+
+  let data = null;
+  try {
+    data = await resp.json();
+  } catch { /* non-JSON error response */ }
+
+  if (resp.status === 401) {
+    throw new Error('Server rejected the username/password (see Settings tab)');
+  }
+  if (!resp.ok || data?.success === false) {
+    throw new Error(data?.error || `Server error (HTTP ${resp.status})`);
+  }
+  return data;
+}
+
+/**
+ * Classify emails as solicited/unsolicited via the remote server.
+ * Input: [{author, subject, date, folderName}] — returns the server's
+ * annotated array (same order) with an `unsolicited` boolean on each.
+ */
+async function classifyRemote(emails, hints) {
+  const data = await serverPost('/api/classify', { emails, hints });
+  return Array.isArray(data.emails) ? data.emails : [];
+}
+
+/**
+ * Upload full email payloads to the remote server.
+ */
+async function uploadRemote(account, emails, skipExisting) {
+  return serverPost('/api/saved-email/download', { account, emails, skipExisting });
+}
+
+/* ------------------------------------------------------------------ */
+/* Thunderbird helpers                                                 */
+/* ------------------------------------------------------------------ */
+
+function isInboxFolder(folder) {
+  const type = String(folder.type || '').toLowerCase();
+  const name = String(folder.name || '').toLowerCase();
+  return type === 'inbox' || (!type && name === 'inbox');
+}
+
+function isInboxOrSentFolder(folder) {
+  const type = String(folder.type || '').toLowerCase();
+  const name = String(folder.name || '').toLowerCase();
+  return type === 'inbox' || type === 'sent' || (!type && (name === 'inbox' || name === 'sent'));
+}
+
+function collectFolders(rootFolders, predicate) {
   const folders = [];
-  const seenFolderIds = new Set();
-
+  const seen = new Set();
   function visit(folder) {
-    if (!folder) {
-      return;
-    }
-
-    const folderType = String(folder.type || '').toLowerCase();
-    const folderName = String(folder.name || '').toLowerCase();
-    const isCanonicalInboxOrSent = folderType === 'inbox' || folderType === 'sent';
-    const isNamedInboxOrSentWithoutType = !folderType && (folderName === 'inbox' || folderName === 'sent');
-
-    if ((isCanonicalInboxOrSent || isNamedInboxOrSentWithoutType) && !seenFolderIds.has(String(folder.id))) {
-      seenFolderIds.add(String(folder.id));
+    if (!folder) return;
+    if (predicate(folder) && !seen.has(String(folder.id))) {
+      seen.add(String(folder.id));
       folders.push(folder);
     }
-
-    const children = Array.isArray(folder.subFolders) ? folder.subFolders : [];
-    for (const child of children) {
-      visit(child);
-    }
+    for (const child of (folder.subFolders || [])) visit(child);
   }
-
-  for (const account of accounts || []) {
-    const rootFolders = Array.isArray(account.folders) ? account.folders : [];
-    for (const folder of rootFolders) {
-      visit(folder);
-    }
-  }
-
+  for (const folder of (rootFolders || [])) visit(folder);
   return folders;
+}
+
+async function findAccountByEmail(accountEmail) {
+  const accounts = await messenger.accounts.list();
+  return accounts.find((a) =>
+    (a.identities || []).some((id) => String(id.email || '').toLowerCase() === String(accountEmail).toLowerCase())
+  ) || null;
 }
 
 async function getAllMessagesForQuery(queryInfo, folderById = new Map(), limit = Infinity) {
@@ -71,15 +136,11 @@ async function getAllMessagesForQuery(queryInfo, folderById = new Map(), limit =
     throw new Error('Thunderbird messages.query API is unavailable.');
   }
 
-  const startedAt = Date.now();
   const collected = [];
-  let pageCount = 0;
-  let usedFallbackFolder = false;
   let page;
 
   try {
     page = await messenger.messages.query(queryInfo);
-    pageCount += 1;
   } catch (error) {
     const fallbackFolderId = queryInfo?.folderId;
     if (fallbackFolderId && !Array.isArray(fallbackFolderId)) {
@@ -93,8 +154,6 @@ async function getAllMessagesForQuery(queryInfo, folderById = new Map(), limit =
       fallbackQuery.folder = fallbackFolder;
 
       page = await messenger.messages.query(fallbackQuery);
-      pageCount += 1;
-      usedFallbackFolder = true;
     } else {
       throw error;
     }
@@ -106,364 +165,222 @@ async function getAllMessagesForQuery(queryInfo, folderById = new Map(), limit =
 
   while (page?.id && messenger.messages.continueList && collected.length < limit) {
     page = await messenger.messages.continueList(page.id);
-    pageCount += 1;
     if (Array.isArray(page?.messages)) {
       collected.push(...page.messages);
     }
   }
 
-  return {
-    messages: collected.slice(0, limit),
-    diagnostics: {
-      elapsedMs: Date.now() - startedAt,
-      pageCount,
-      usedFallbackFolder,
-    },
-  };
+  return collected.slice(0, limit);
 }
-
-function summarizeMessage(message, folderNameById) {
-  const folderId = String(message.folder?.id || message.folderId || '');
-  return {
-    id: message.id,
-    subject: message.subject || '',
-    author: message.author || '',
-    recipients: Array.isArray(message.recipients) ? message.recipients : [],
-    date: message.date || message.receivedDate || null,
-    snippet: message.snippet || '',
-    unread: Boolean(message.read === false || message.unread),
-    flagged: Boolean(message.flagged),
-    tags: Array.isArray(message.tags) ? message.tags : [],
-    folderId: folderId || null,
-    folderName: folderNameById.get(folderId) || null,
-  };
-}
-
-async function performEmailSearch(filter, mode = 'fullText') {
-  const normalizedFilter = String(filter || '').trim();
-  const searchMode = ['body', 'subject', 'author'].includes(mode) ? mode : 'fullText';
-  if (!normalizedFilter) {
-    return {
-      filter: normalizedFilter,
-      searchMode,
-      elapsedMs: 0,
-      matchedCount: 0,
-      returnedCount: 0,
-      messages: [],
-      foldersSearched: [],
-      folderDiagnostics: [],
-    };
-  }
-
-  const startedAt = Date.now();
-  const folders = await collectTargetFolders();
-  const folderIds = folders.map((folder) => folder.id).filter(Boolean);
-  const folderById = new Map(folders.map((folder) => [String(folder.id), folder]));
-  const folderNameById = new Map(folders.map((folder) => [String(folder.id), folder.name || folder.path || String(folder.id)]));
-
-  if (folderIds.length === 0) {
-    return {
-      filter: normalizedFilter,
-      elapsedMs: Date.now() - startedAt,
-      matchedCount: 0,
-      returnedCount: 0,
-      messages: [],
-      foldersSearched: [],
-      folderDiagnostics: [],
-      warning: 'No Inbox/Sent folders found.',
-    };
-  }
-
-  // For body/fullText modes, issue a single global query without a folderId so Thunderbird
-  // can use the Gloda full-text index rather than scanning each folder individually.
-  // For author mode, fetch all metadata (no filter) and do client-side substring matching
-  // because the API only supports exact/prefix matching on the address part.
-  const filterLower = normalizedFilter.toLowerCase();
-  const usesGloda = searchMode === 'body' || searchMode === 'fullText';
-
-  if (usesGloda) {
-    const glodaStartedAt = Date.now();
-    let glodaResult;
-    try {
-      glodaResult = await getAllMessagesForQuery(
-        { [searchMode]: normalizedFilter, folderId: folderIds },
-        folderById,
-        EMAIL_RESULT_LIMIT,
-      );
-    } catch {
-      // folderId array may not be supported in older TB builds — fall back to no folder filter
-      glodaResult = await getAllMessagesForQuery(
-        { [searchMode]: normalizedFilter },
-        folderById,
-        EMAIL_RESULT_LIMIT,
-      );
-    }
-
-    const summarized = glodaResult.messages
-      .map((m) => summarizeMessage(m, folderNameById))
-      .sort((l, r) => new Date(r.date || 0).getTime() - new Date(l.date || 0).getTime());
-    const topMessages = summarized.slice(0, EMAIL_RESULT_LIMIT);
-
-    return {
-      filter: normalizedFilter,
-      searchMode,
-      elapsedMs: Date.now() - glodaStartedAt,
-      matchedCount: summarized.length,
-      returnedCount: topMessages.length,
-      foldersSearched: folders.map((f) => ({ id: f.id, name: f.name || null, type: f.type || null })),
-      folderDiagnostics: [{
-        folderId: 'global',
-        folderName: 'global (Gloda)',
-        folderType: null,
-        matchedCount: glodaResult.messages.length,
-        elapsedMs: glodaResult.diagnostics.elapsedMs,
-        pageCount: glodaResult.diagnostics.pageCount,
-        usedFallbackFolder: glodaResult.diagnostics.usedFallbackFolder,
-        error: null,
-      }],
-      messages: topMessages,
-    };
-  }
-
-  const messagesById = new Map();
-  const folderResults = await Promise.all(
-    folderIds.map(async (folderId) => {
-      const folder = folderById.get(String(folderId));
-
-      try {
-        const isClientFiltered = searchMode === 'author' || searchMode === 'subject';
-        const queryInfo = isClientFiltered ? { folderId } : { [searchMode]: normalizedFilter, folderId };
-        // For metadata-only modes (subject/author) there's no body to fetch so use no limit —
-        // all headers are lightweight and we need to scan the full folder to avoid missing matches.
-        const fetchLimit = isClientFiltered ? Infinity : EMAIL_RESULT_LIMIT;
-
-        const result = await getAllMessagesForQuery(queryInfo, folderById, fetchLimit);
-
-        const messages = searchMode === 'author'
-          ? result.messages.filter((m) => String(m.author || '').toLowerCase().includes(filterLower))
-          : searchMode === 'subject'
-            ? result.messages.filter((m) => String(m.subject || '').toLowerCase().includes(filterLower))
-            : result.messages;
-
-        return {
-          folderId: String(folderId),
-          folderName: folder?.name || folder?.path || String(folderId),
-          folderType: folder?.type || null,
-          matchedCount: messages.length,
-          elapsedMs: result.diagnostics.elapsedMs,
-          pageCount: result.diagnostics.pageCount,
-          usedFallbackFolder: result.diagnostics.usedFallbackFolder,
-          error: null,
-          messages,
-        };
-      } catch (error) {
-        return {
-          folderId: String(folderId),
-          folderName: folder?.name || folder?.path || String(folderId),
-          folderType: folder?.type || null,
-          matchedCount: 0,
-          elapsedMs: 0,
-          pageCount: 0,
-          usedFallbackFolder: false,
-          error: error?.message || String(error),
-          messages: [],
-        };
-      }
-    })
-  );
-
-  for (const folderResult of folderResults) {
-    for (const message of folderResult.messages) {
-      messagesById.set(String(message.id), summarizeMessage(message, folderNameById));
-    }
-  }
-
-  const summarized = Array.from(messagesById.values())
-    .sort((left, right) => new Date(right.date || 0).getTime() - new Date(left.date || 0).getTime());
-
-  const topMessages = summarized.slice(0, EMAIL_RESULT_LIMIT);
-  return {
-    filter: normalizedFilter,
-    searchMode,
-    elapsedMs: Date.now() - startedAt,
-    matchedCount: summarized.length,
-    returnedCount: topMessages.length,
-    foldersSearched: folders.map((folder) => ({ id: folder.id, name: folder.name || null, type: folder.type || null })),
-    folderDiagnostics: folderResults.map(({ messages, ...diagnostics }) => diagnostics),
-    messages: topMessages,
-  };
-}
-
-async function ensureCompanionSpace() {
-  try {
-    if (!messenger.spaces || typeof messenger.spaces.query !== 'function') {
-      console.warn('Spaces API unavailable in this Thunderbird build.');
-      return;
-    }
-
-    const existing = await messenger.spaces.query({
-      isSelfOwned: true,
-      name: SPACE_NAME,
-    });
-
-    if (existing.length > 0) {
-      await messenger.spaces.update(
-        existing[0].id,
-        SPACE_URL,
-        spaceButtonProperties
-      );
-      return;
-    }
-
-    await messenger.spaces.create(
-      SPACE_NAME,
-      SPACE_URL,
-      spaceButtonProperties
-    );
-  } catch (error) {
-    console.error('Failed to initialize AI Companion space:', error);
-  }
-}
-
-messenger.runtime.onInstalled.addListener(() => {
-  ensureCompanionSpace();
-});
-
-messenger.runtime.onStartup.addListener(() => {
-  ensureCompanionSpace();
-});
-
-messenger.runtime.onMessage.addListener((message) => {
-  if (!message || typeof message !== 'object') {
-    return undefined;
-  }
-
-  if (message.type === 'email-search') {
-    return performEmailSearch(message.filter || '', message.mode || 'fullText');
-  }
-
-  if (message.type === 'delete-messages') {
-    return deleteMessagesByMeta(message.messages || []);
-  }
-
-  if (message.type === 'open-email') {
-    return openEmailByMeta(message.subject, message.date);
-  }
-
-  if (message.type === 'download-emails') {
-    return downloadEmailsByMeta(message.messages || [], message.account || '');
-  }
-
-  if (message.type === 'download-all-emails') {
-    return downloadAllAccountEmails(message.account || '');
-  }
-
-  if (message.type === 'download-emails-range') {
-    return downloadAccountEmailsInRange(message.account || '', message.fromDate, message.toDate);
-  }
-
-  return undefined;
-});
 
 /**
- * Delete messages identified by {subject, date} pairs.
- * Searches all inbox/sent folders per-message using fromDate/toDate + subject filter.
+ * Collect message headers for an account's folders within a date range.
+ * Deduplicates by message id.
  */
-async function deleteMessagesByMeta(messageMetas) {
-  const deleted = [];
-  const notFound = [];
-  const errors = [];
-
-  // Collect ALL folders across all accounts (not just Inbox/Sent) so we can find any email
-  let allFolders = [];
-  try {
-    const accounts = await messenger.accounts.list();
-    function visit(folder) {
-      allFolders.push(folder);
-      for (const child of (folder.subFolders || [])) visit(child);
-    }
-    for (const account of accounts) {
-      for (const folder of (account.folders || [])) visit(folder);
-    }
-  } catch (e) {
-    // fall back to empty — per-message queries will try without a folder
+async function collectMessagesInRange(accountEmail, fromDateStr, toDateStr, folderPredicate) {
+  const fromDate = fromDateStr ? new Date(fromDateStr) : null;
+  const toDate = toDateStr ? new Date(toDateStr) : null;
+  if (!fromDate || isNaN(fromDate) || !toDate || isNaN(toDate)) {
+    throw new Error('Invalid fromDate or toDate');
   }
 
-  const folderById = new Map(allFolders.map((f) => [String(f.id), f]));
+  const account = await findAccountByEmail(accountEmail);
+  if (!account) {
+    throw new Error(`Account not found: ${accountEmail}`);
+  }
 
-  for (const meta of messageMetas) {
+  const folders = collectFolders(account.folders, folderPredicate);
+  if (folders.length === 0) {
+    throw new Error('No matching folders found for this account');
+  }
+
+  const folderById = new Map(folders.map((f) => [String(f.id), f]));
+  const folderNameById = new Map(folders.map((f) => [String(f.id), f.name || f.path || String(f.id)]));
+
+  const all = [];
+  for (const folder of folders) {
     try {
-      const subject = String(meta.subject || '').trim();
-      if (!subject) {
-        notFound.push('(no subject)');
-        continue;
+      const messages = await getAllMessagesForQuery(
+        { folderId: folder.id, fromDate, toDate },
+        folderById,
+        Infinity,
+      );
+      all.push(...messages);
+    } catch { /* skip inaccessible folder */ }
+  }
+
+  const seen = new Set();
+  const unique = all.filter((m) => {
+    const key = String(m.id);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+
+  return { messages: unique, folderNameById };
+}
+
+/* ------------------------------------------------------------------ */
+/* Message handlers                                                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * List account email addresses known to Thunderbird.
+ */
+async function listAccounts() {
+  const accounts = await messenger.accounts.list();
+  const emails = [];
+  for (const account of (accounts || [])) {
+    for (const identity of (account.identities || [])) {
+      const email = String(identity.email || '').trim();
+      if (email && !emails.includes(email)) emails.push(email);
+    }
+  }
+  return { success: true, accounts: emails };
+}
+
+/**
+ * Screen an account's inbox for a date range: classify every message via the
+ * remote server and return summaries (including Thunderbird message ids so
+ * the UI can delete precisely).
+ */
+async function screenRange(accountEmail, fromDateStr, toDateStr) {
+  try {
+    const { messages, folderNameById } = await collectMessagesInRange(
+      accountEmail, fromDateStr, toDateStr, isInboxFolder,
+    );
+
+    if (messages.length === 0) {
+      return { success: true, total: 0, unsolicitedCount: 0, messages: [] };
+    }
+
+    const { unsolicitedHints } = await getServerSettings();
+
+    const payload = messages.map((m) => ({
+      author: m.author || '',
+      subject: m.subject || '',
+      date: m.date ? new Date(m.date).toISOString() : null,
+      folderName: folderNameById.get(String(m.folder?.id || m.folderId || '')) || 'Inbox',
+    }));
+
+    const annotated = await classifyRemote(payload, unsolicitedHints);
+
+    const results = messages.map((m, i) => ({
+      id: m.id,
+      subject: m.subject || '',
+      author: m.author || '',
+      date: m.date ? new Date(m.date).toISOString() : null,
+      folderName: payload[i].folderName,
+      unsolicited: Boolean(annotated[i]?.unsolicited),
+    })).sort((l, r) => new Date(r.date || 0).getTime() - new Date(l.date || 0).getTime());
+
+    return {
+      success: true,
+      total: results.length,
+      unsolicitedCount: results.filter((m) => m.unsolicited).length,
+      messages: results,
+    };
+  } catch (error) {
+    return { success: false, error: error?.message || String(error) };
+  }
+}
+
+/**
+ * Move messages to Trash by Thunderbird message id.
+ */
+async function deleteMessagesByIds(ids) {
+  const validIds = (ids || []).filter((id) => id != null);
+  if (validIds.length === 0) {
+    return { success: true, deleted: 0 };
+  }
+  try {
+    await messenger.messages.delete(validIds, false);
+    return { success: true, deleted: validIds.length };
+  } catch (error) {
+    return { success: false, error: error?.message || String(error) };
+  }
+}
+
+/**
+ * Upload an account's inbox/sent emails in a date range to the remote server.
+ */
+async function uploadRange(accountEmail, fromDateStr, toDateStr) {
+  const BATCH = 20;
+
+  let collected;
+  try {
+    collected = await collectMessagesInRange(accountEmail, fromDateStr, toDateStr, isInboxOrSentFolder);
+  } catch (error) {
+    return { success: false, error: error?.message || String(error), total: 0, saved: 0, skipped: 0, failed: 0 };
+  }
+
+  const { messages } = collected;
+  let totalSaved = 0, totalSkipped = 0, totalFailed = 0;
+  let serverError = '';
+
+  for (let i = 0; i < messages.length; i += BATCH) {
+    const batch = messages.slice(i, i + BATCH);
+    const emailPayloads = [];
+
+    for (const msg of batch) {
+      try {
+        emailPayloads.push(await buildEmailPayload(msg));
+      } catch {
+        totalFailed += 1;
       }
+    }
 
-      const subjectLower = subject.toLowerCase();
-      const dateMs = meta.date ? new Date(meta.date).getTime() : NaN;
-
-      let matched = [];
-
-      if (!Number.isNaN(dateMs)) {
-        // Use a ±5 minute date window across all folders in parallel
-        const fromDate = new Date(dateMs - 5 * 60 * 1000);
-        const toDate = new Date(dateMs + 5 * 60 * 1000);
-
-        const perFolderResults = await Promise.all(
-          allFolders.map(async (folder) => {
-            try {
-              const result = await getAllMessagesForQuery(
-                { folderId: folder.id, fromDate, toDate },
-                folderById,
-                100,
-              );
-              return result.messages;
-            } catch {
-              return [];
-            }
-          })
-        );
-
-        const candidates = perFolderResults.flat();
-        matched = candidates.filter(
-          (m) => String(m.subject || '').trim().toLowerCase() === subjectLower,
-        );
+    if (emailPayloads.length > 0) {
+      try {
+        const result = await uploadRemote(accountEmail, emailPayloads, false);
+        totalSaved += result.saved || 0;
+        totalSkipped += result.skipped || 0;
+        totalFailed += (result.failed || []).length;
+      } catch (e) {
+        totalFailed += emailPayloads.length;
+        serverError = e?.message || String(e);
       }
-
-      // Fallback: subject-only global search if date unavailable or no match found
-      if (matched.length === 0) {
-        try {
-          const result = await getAllMessagesForQuery({ subject }, folderById, 200);
-          matched = result.messages.filter(
-            (m) => String(m.subject || '').trim().toLowerCase() === subjectLower,
-          );
-        } catch {
-          // ignore — will report notFound below
-        }
-      }
-
-      if (matched.length === 0) {
-        notFound.push(subject);
-        continue;
-      }
-
-      // Deduplicate by message id
-      const uniqueIds = [...new Set(matched.map((m) => m.id))];
-
-      // Move to Trash (skipTrash=false)
-      await messenger.messages.delete(uniqueIds, false);
-      deleted.push(subject);
-    } catch (error) {
-      errors.push({ subject: meta.subject, error: error?.message || String(error) });
     }
   }
 
-  return { deleted, notFound, errors };
+  return {
+    success: !serverError,
+    ...(serverError ? { error: serverError } : {}),
+    total: messages.length,
+    saved: totalSaved,
+    skipped: totalSkipped,
+    failed: totalFailed,
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Email payload building                                              */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Walk a MessagePart tree, collecting plain-text body parts and attachment metadata.
+ */
+function walkMessageParts(part, bodyParts, htmlParts, attachmentMeta) {
+  if (!part) return;
+  const ct = String(part.contentType || '').toLowerCase();
+  const disp = String(part.headers?.['content-disposition']?.[0] || '').toLowerCase();
+  const isAttachment = disp.startsWith('attachment') || (part.name && ct !== 'text/plain' && ct !== 'text/html');
+
+  if (isAttachment) {
+    attachmentMeta.push({ name: part.name || 'attachment', contentType: ct });
+  } else if (ct === 'text/plain') {
+    if (part.body) bodyParts.push(part.body);
+  } else if (ct === 'text/html') {
+    if (part.body) htmlParts.push(part.body);
+  }
+
+  for (const sub of (part.parts || [])) {
+    walkMessageParts(sub, bodyParts, htmlParts, attachmentMeta);
+  }
 }
 
 /**
  * Build a full email payload (body, headers, attachments) from a Thunderbird message object.
- * Shared by both download functions.
  */
 async function buildEmailPayload(msg) {
   let from = msg.author || '';
@@ -537,392 +454,87 @@ async function buildEmailPayload(msg) {
   return { thunderbirdId, messageId, threadId, inReplyTo, references, from, to, cc, bcc, subject: msg.subject || '', date, body, attachments: finalAttachments };
 }
 
-/**
- * Download all inbox/sent emails for a given account email address, in batches.
- */
-async function downloadAllAccountEmails(accountEmail) {
-  const BATCH = 20;
+/* ------------------------------------------------------------------ */
+/* Companion space + runtime wiring                                    */
+/* ------------------------------------------------------------------ */
 
-  // Find the target account by identity email
-  const accounts = await messenger.accounts.list();
-  const targetAccount = accounts.find((a) =>
-    (a.identities || []).some((id) => String(id.email || '').toLowerCase() === accountEmail.toLowerCase())
-  );
-
-  if (!targetAccount) {
-    return { error: `Account not found: ${accountEmail}`, total: 0, saved: 0, skipped: 0, failed: 0 };
-  }
-
-  // Collect inbox/sent folders for this account only
-  const folders = [];
-  const seenIds = new Set();
-  function visitForDownload(folder) {
-    const type = String(folder.type || '').toLowerCase();
-    const name = String(folder.name || '').toLowerCase();
-    if ((type === 'inbox' || type === 'sent' || (!type && (name === 'inbox' || name === 'sent'))) && !seenIds.has(folder.id)) {
-      seenIds.add(folder.id);
-      folders.push(folder);
-    }
-    for (const child of (folder.subFolders || [])) visitForDownload(child);
-  }
-  for (const folder of (targetAccount.folders || [])) visitForDownload(folder);
-
-  if (folders.length === 0) {
-    return { error: 'No inbox/sent folders found for this account', total: 0, saved: 0, skipped: 0, failed: 0 };
-  }
-
-  const folderById = new Map(folders.map((f) => [String(f.id), f]));
-
-  const SENT_CUTOFF = new Date('2020-07-01T00:00:00.000Z');
-
-  // Gather all message headers (lightweight — no body fetch yet)
-  const allMessages = [];
-  for (const folder of folders) {
-    try {
-      const type = String(folder.type || '').toLowerCase();
-      const name = String(folder.name || '').toLowerCase();
-      const isSent = type === 'sent' || (!type && name === 'sent');
-      const queryInfo = isSent
-        ? { folderId: folder.id, fromDate: SENT_CUTOFF }
-        : { folderId: folder.id };
-      const result = await getAllMessagesForQuery(queryInfo, folderById, Infinity);
-      allMessages.push(...result.messages);
-    } catch { /* skip inaccessible folder */ }
-  }
-
-  let totalSaved = 0, totalSkipped = 0, totalFailed = 0;
-
-  // Process in batches to keep request sizes manageable
-  for (let i = 0; i < allMessages.length; i += BATCH) {
-    const batch = allMessages.slice(i, i + BATCH);
-    const emailPayloads = [];
-
-    for (const msg of batch) {
-      try {
-        const payload = await buildEmailPayload(msg);
-        emailPayloads.push(payload);
-      } catch (e) {
-        totalFailed += 1;
-      }
-    }
-
-    if (emailPayloads.length > 0) {
-      try {
-        const resp = await fetch('http://127.0.0.1:8787/api/saved-email/download', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ account: accountEmail, emails: emailPayloads, skipExisting: true }),
-        });
-        const result = await resp.json();
-        totalSaved += result.saved || 0;
-        totalSkipped += result.skipped || 0;
-        totalFailed += (result.failed || []).length;
-      } catch (e) {
-        totalFailed += emailPayloads.length;
-      }
-    }
-  }
-
-  return { total: allMessages.length, saved: totalSaved, skipped: totalSkipped, failed: totalFailed };
-}
-
-/**
- * Download emails for an account within a date range and save to vault (overwriting existing).
- */
-async function downloadAccountEmailsInRange(accountEmail, fromDateStr, toDateStr) {
-  const BATCH = 20;
-  const fromDate = fromDateStr ? new Date(fromDateStr) : null;
-  const toDate = toDateStr ? new Date(toDateStr) : null;
-
-  if (!fromDate || isNaN(fromDate) || !toDate || isNaN(toDate)) {
-    return { error: 'Invalid fromDate or toDate', total: 0, saved: 0, skipped: 0, failed: 0 };
-  }
-
-  const accounts = await messenger.accounts.list();
-  const targetAccount = accounts.find((a) =>
-    (a.identities || []).some((id) => String(id.email || '').toLowerCase() === accountEmail.toLowerCase())
-  );
-
-  if (!targetAccount) {
-    return { error: `Account not found: ${accountEmail}`, total: 0, saved: 0, skipped: 0, failed: 0 };
-  }
-
-  const folders = [];
-  const seenIds = new Set();
-  function visitForRange(folder) {
-    const type = String(folder.type || '').toLowerCase();
-    const name = String(folder.name || '').toLowerCase();
-    const isInboxOrSent = type === 'inbox' || type === 'sent'
-      || (!type && (name === 'inbox' || name === 'sent'));
-    if (isInboxOrSent && !seenIds.has(folder.id)) {
-      seenIds.add(folder.id);
-      folders.push(folder);
-    }
-    for (const child of (folder.subFolders || [])) visitForRange(child);
-  }
-  for (const folder of (targetAccount.folders || [])) visitForRange(folder);
-
-  if (folders.length === 0) {
-    return { error: 'No inbox/sent folders found for this account', total: 0, saved: 0, skipped: 0, failed: 0 };
-  }
-
-  const folderById = new Map(folders.map((f) => [String(f.id), f]));
-
-  const allMessages = [];
-  for (const folder of folders) {
-    try {
-      const result = await getAllMessagesForQuery(
-        { folderId: folder.id, fromDate, toDate },
-        folderById,
-        Infinity,
-      );
-      allMessages.push(...result.messages);
-    } catch { /* skip inaccessible folder */ }
-  }
-
-  // Deduplicate by message id
-  const seen = new Set();
-  const unique = allMessages.filter((m) => {
-    const key = String(m.id);
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-
-  let totalSaved = 0, totalSkipped = 0, totalFailed = 0;
-
-  for (let i = 0; i < unique.length; i += BATCH) {
-    const batch = unique.slice(i, i + BATCH);
-    const emailPayloads = [];
-
-    for (const msg of batch) {
-      try {
-        const payload = await buildEmailPayload(msg);
-        emailPayloads.push(payload);
-      } catch {
-        totalFailed += 1;
-      }
-    }
-
-    if (emailPayloads.length > 0) {
-      try {
-        const resp = await fetch('http://127.0.0.1:8787/api/saved-email/download', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ account: accountEmail, emails: emailPayloads, skipExisting: false }),
-        });
-        const result = await resp.json();
-        totalSaved += result.saved || 0;
-        totalSkipped += result.skipped || 0;
-        totalFailed += (result.failed || []).length;
-      } catch {
-        totalFailed += emailPayloads.length;
-      }
-    }
-  }
-
-  return { total: unique.length, saved: totalSaved, skipped: totalSkipped, failed: totalFailed };
-}
-
-async function collectAllFolders() {
-  const all = [];
-  const accounts = await messenger.accounts.list();
-  function visit(folder) {
-    all.push(folder);
-    for (const child of (folder.subFolders || [])) visit(child);
-  }
-  for (const account of accounts) {
-    for (const folder of (account.folders || [])) visit(folder);
-  }
-  return all;
-}
-
-/**
- * Find a single Thunderbird message object by subject + date.
- */
-async function findThunderbirdMessage(subject, date, allFolders, folderById) {
-  const subjectLower = String(subject || '').trim().toLowerCase();
-  const dateMs = date ? new Date(date).getTime() : NaN;
-
-  if (!Number.isNaN(dateMs)) {
-    const fromDate = new Date(dateMs - 5 * 60 * 1000);
-    const toDate = new Date(dateMs + 5 * 60 * 1000);
-    const perFolder = await Promise.all(
-      allFolders.map(async (folder) => {
-        try {
-          const r = await getAllMessagesForQuery({ folderId: folder.id, fromDate, toDate }, folderById, 100);
-          return r.messages;
-        } catch { return []; }
-      })
-    );
-    const found = perFolder.flat().find((m) => String(m.subject || '').trim().toLowerCase() === subjectLower);
-    if (found) return found;
-  }
-
-  // Fallback: subject search
+async function ensureCompanionSpace() {
   try {
-    const r = await getAllMessagesForQuery({ subject: String(subject || '') }, folderById, 50);
-    return r.messages.find((m) => String(m.subject || '').trim().toLowerCase() === subjectLower) || null;
-  } catch { return null; }
-}
-
-/**
- * Download emails from Thunderbird (raw EML + attachments) and POST to local server for saving.
- */
-/**
- * Walk a MessagePart tree, collecting plain-text body parts and attachment metadata.
- */
-function walkMessageParts(part, bodyParts, htmlParts, attachmentMeta) {
-  if (!part) return;
-  const ct = String(part.contentType || '').toLowerCase();
-  const disp = String(part.headers?.['content-disposition']?.[0] || '').toLowerCase();
-  const isAttachment = disp.startsWith('attachment') || (part.name && ct !== 'text/plain' && ct !== 'text/html');
-
-  if (isAttachment) {
-    attachmentMeta.push({ name: part.name || 'attachment', contentType: ct });
-  } else if (ct === 'text/plain') {
-    if (part.body) bodyParts.push(part.body);
-  } else if (ct === 'text/html') {
-    if (part.body) htmlParts.push(part.body);
-  }
-
-  for (const sub of (part.parts || [])) {
-    walkMessageParts(sub, bodyParts, htmlParts, attachmentMeta);
-  }
-}
-
-async function downloadEmailsByMeta(messageMetas, accountEmail) {
-  let allFolders = [];
-  try { allFolders = await collectAllFolders(); } catch {}
-  const folderById = new Map(allFolders.map((f) => [String(f.id), f]));
-
-  const emailPayloads = [];
-  const failed = [];
-
-  for (const meta of messageMetas) {
-    const subject = String(meta.subject || '').trim();
-    try {
-      const matched = await findThunderbirdMessage(subject, meta.date, allFolders, folderById);
-      if (!matched) {
-        failed.push({ subject, error: 'Not found in Thunderbird' });
-        continue;
-      }
-      const payload = await buildEmailPayload(matched);
-      emailPayloads.push(payload);
-    } catch (error) {
-      failed.push({ subject, error: error?.message || String(error) });
+    if (!messenger.spaces || typeof messenger.spaces.query !== 'function') {
+      console.warn('Spaces API unavailable in this Thunderbird build.');
+      return;
     }
-  }
 
-  if (emailPayloads.length === 0) {
-    return { total: messageMetas.length, saved: 0, savedFiles: [], failed };
-  }
-
-  try {
-    const resp = await fetch('http://127.0.0.1:8787/api/saved-email/download', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ account: accountEmail, emails: emailPayloads }),
+    const existing = await messenger.spaces.query({
+      isSelfOwned: true,
+      name: SPACE_NAME,
     });
-    const serverResult = await resp.json();
-    return {
-      total: messageMetas.length,
-      saved: serverResult.saved || 0,
-      savedFiles: serverResult.savedFiles || [],
-      failed: [...failed, ...(serverResult.failed || [])],
-    };
-  } catch (e) {
-    return { total: messageMetas.length, saved: 0, savedFiles: [], failed: [...failed, { subject: '(server)', error: e.message }] };
-  }
-}
 
-/**
- * Open a message in Thunderbird by finding it via subject + date window.
- */
-async function openEmailByMeta(subject, date) {
-  const subjectStr = String(subject || '').trim();
-  if (!subjectStr) {
-    return { success: false, error: 'No subject provided' };
-  }
+    if (existing.length > 0) {
+      await messenger.spaces.update(
+        existing[0].id,
+        SPACE_URL,
+        spaceButtonProperties
+      );
+      return;
+    }
 
-  const subjectLower = subjectStr.toLowerCase();
-  const dateMs = date ? new Date(date).getTime() : NaN;
-
-  let matched = null;
-
-  // Try date-windowed search first
-  if (!Number.isNaN(dateMs)) {
-    const fromDate = new Date(dateMs - 5 * 60 * 1000);
-    const toDate = new Date(dateMs + 5 * 60 * 1000);
-    const folders = await collectTargetFolders();
-    const folderById = new Map(folders.map((f) => [String(f.id), f]));
-
-    const perFolderResults = await Promise.all(
-      folders.map(async (folder) => {
-        try {
-          const result = await getAllMessagesForQuery(
-            { folderId: folder.id, fromDate, toDate },
-            folderById,
-            100,
-          );
-          return result.messages;
-        } catch {
-          return [];
-        }
-      })
+    await messenger.spaces.create(
+      SPACE_NAME,
+      SPACE_URL,
+      spaceButtonProperties
     );
-
-    matched = perFolderResults.flat().find(
-      (m) => String(m.subject || '').trim().toLowerCase() === subjectLower,
-    ) || null;
-  }
-
-  // Fallback: subject search
-  if (!matched) {
-    try {
-      const result = await getAllMessagesForQuery({ subject: subjectStr }, new Map(), 50);
-      matched = result.messages.find(
-        (m) => String(m.subject || '').trim().toLowerCase() === subjectLower,
-      ) || null;
-    } catch {
-      // ignore
-    }
-  }
-
-  if (!matched) {
-    return { success: false, error: `Message not found: ${subjectStr}` };
-  }
-
-  try {
-    await messenger.messageDisplay.open({ messageId: matched.id });
-    return { success: true };
-  } catch {
-    // Fallback: open in a new window
-    try {
-      await messenger.windows.create({ type: 'messageDisplay', messageId: matched.id });
-      return { success: true };
-    } catch (err2) {
-      return { success: false, error: err2?.message || String(err2) };
-    }
+  } catch (error) {
+    console.error('Failed to initialize AI Companion space:', error);
   }
 }
+
+messenger.runtime.onInstalled.addListener(() => {
+  ensureCompanionSpace();
+});
+
+messenger.runtime.onStartup.addListener(() => {
+  ensureCompanionSpace();
+});
+
+messenger.runtime.onMessage.addListener((message) => {
+  if (!message || typeof message !== 'object') {
+    return undefined;
+  }
+
+  if (message.type === 'list-accounts') {
+    return listAccounts();
+  }
+
+  if (message.type === 'screen-range') {
+    return screenRange(message.account || '', message.fromDate, message.toDate);
+  }
+
+  if (message.type === 'delete-by-ids') {
+    return deleteMessagesByIds(message.ids || []);
+  }
+
+  if (message.type === 'upload-range') {
+    return uploadRange(message.account || '', message.fromDate, message.toDate);
+  }
+
+  return undefined;
+});
 
 ensureCompanionSpace();
 
 /**
- * Auto-delete unsolicited emails on receipt if the setting is enabled.
+ * On new mail: classify via the remote server, delete unsolicited messages
+ * (if the setting is enabled) and upload the rest.
  */
 if (messenger.messages?.onNewMailReceived) {
   messenger.messages.onNewMailReceived.addListener(async (folder, messageList) => {
     try {
-      const storage = messenger.storage?.local;
-      if (!storage) return;
+      const settings = await getServerSettings();
+      if (!settings.serverUsername || !settings.serverPassword) return;
 
-      const saved = await storage.get(['deleteUnsolicited', 'unsolicitedHints']);
       const messages = Array.isArray(messageList?.messages) ? messageList.messages : [];
       if (messages.length === 0) return;
-
-      const hints = Array.isArray(saved?.unsolicitedHints) ? saved.unsolicitedHints : [];
 
       const payload = messages.map((m) => ({
         subject: m.subject || '',
@@ -931,20 +543,12 @@ if (messenger.messages?.onNewMailReceived) {
         folderName: folder?.name || '',
       }));
 
-      const resp = await fetch('http://127.0.0.1:8787/api/classify/messages', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ messages: payload, hints }),
-      });
-
-      if (!resp.ok) return;
-      const data = await resp.json();
-      if (!data.success) return;
+      const annotated = await classifyRemote(payload, settings.unsolicitedHints);
 
       const unsolicitedIds = [];
       const solicitedMessages = [];
 
-      (data.messages || []).forEach((m, i) => {
+      annotated.forEach((m, i) => {
         if (m.unsolicited) {
           if (messages[i]?.id != null) unsolicitedIds.push(messages[i].id);
         } else {
@@ -953,12 +557,12 @@ if (messenger.messages?.onNewMailReceived) {
       });
 
       // Delete unsolicited if setting enabled
-      if (saved?.deleteUnsolicited && unsolicitedIds.length > 0) {
+      if (settings.deleteUnsolicited && unsolicitedIds.length > 0) {
         await messenger.messages.delete(unsolicitedIds, false);
         console.log(`Auto-deleted ${unsolicitedIds.length} unsolicited message(s) from ${folder?.name}`);
       }
 
-      // Save solicited emails to vault
+      // Upload solicited emails to the server
       if (solicitedMessages.length > 0) {
         // Determine account from folder
         const accountEmail = folder?.accountId
@@ -971,12 +575,8 @@ if (messenger.messages?.onNewMailReceived) {
           );
           const valid = emailPayloads.filter(Boolean);
           if (valid.length > 0) {
-            await fetch('http://127.0.0.1:8787/api/saved-email/download', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ account: accountEmail, emails: valid, skipExisting: true }),
-            });
-            console.log(`Saved ${valid.length} solicited message(s) to vault for ${accountEmail}`);
+            await uploadRemote(accountEmail, valid, true);
+            console.log(`Uploaded ${valid.length} solicited message(s) for ${accountEmail}`);
           }
         }
       }

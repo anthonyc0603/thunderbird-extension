@@ -1,8 +1,6 @@
 import { useEffect, useState, useCallback } from 'react'
-import { Loader2, Search, Trash2, X, HardDriveDownload, Plus, Paperclip, CheckCircle2, MinusCircle, AlertCircle } from 'lucide-react'
-import { loadStoredSettings, saveStoredSettings, ensureWsConnected } from '../utils/helpers'
-
-const API_BASE = 'http://127.0.0.1:8787'
+import { Loader2, Search, Trash2, X, HardDriveDownload, Plus } from 'lucide-react'
+import { loadStoredSettings, saveStoredSettings, sendRuntimeMessage } from '../utils/helpers'
 
 function today() {
   return new Date().toISOString().slice(0, 10)
@@ -18,48 +16,35 @@ export default function ActionsTab() {
   const [accounts, setAccounts] = useState([])
   const [accountsError, setAccountsError] = useState('')
 
-  // Shared account + date range for both sections
+  // Screening state
   const [account, setAccount] = useState('')
   const [fromDate, setFromDate] = useState(monthAgo())
   const [toDate, setToDate] = useState(today())
-
-  // Screening state
   const [screenState, setScreenState] = useState({ isLoading: false, error: '', result: null })
   const [checked, setChecked] = useState(new Set())
   const [deleteState, setDeleteState] = useState({ isLoading: false, error: '', result: null })
 
-  // Vault save state (uses its own account/date range)
-  const [vaultAccount, setVaultAccount] = useState('')
-  const [vaultFrom, setVaultFrom] = useState(monthAgo())
-  const [vaultTo, setVaultTo] = useState(today())
-  const [vaultState, setVaultState] = useState({ isLoading: false, error: '', result: null })
-
-  // Attachment batch processing state
-  const [attAccount, setAttAccount] = useState('')
-  const [attFrom, setAttFrom] = useState(monthAgo())
-  const [attTo, setAttTo] = useState(today())
-  const [attBatchState, setAttBatchState] = useState({
-    status: 'idle', // idle | starting | running | complete | error
-    jobId: null, total: 0, items: [], copied: 0, skipped: 0, failed: 0, error: ''
-  })
+  // Upload state
+  const [uploadAccount, setUploadAccount] = useState('')
+  const [uploadFrom, setUploadFrom] = useState(monthAgo())
+  const [uploadTo, setUploadTo] = useState(today())
+  const [uploadState, setUploadState] = useState({ isLoading: false, error: '', result: null })
 
   // Unsolicited hints
   const [hints, setHints] = useState([])
   const [newHint, setNewHint] = useState('')
 
-  // Load accounts on mount
+  // Load accounts from Thunderbird on mount
   useEffect(() => {
-    fetch(`${API_BASE}/api/gloda/accounts`)
-      .then((r) => r.json())
+    sendRuntimeMessage({ type: 'list-accounts' })
       .then((data) => {
-        if (!data.success || !data.accounts?.length) {
-          setAccountsError('No IMAP accounts found in Gloda index')
+        if (!data?.success || !data.accounts?.length) {
+          setAccountsError('No mail accounts found in Thunderbird')
           return
         }
         setAccounts(data.accounts)
         setAccount(data.accounts[0])
-        setVaultAccount(data.accounts[0])
-        setAttAccount(data.accounts[0])
+        setUploadAccount(data.accounts[0])
       })
       .catch((err) => setAccountsError(err.message || 'Failed to load accounts'))
 
@@ -88,18 +73,13 @@ export default function ActionsTab() {
     setChecked(new Set())
     setDeleteState({ isLoading: false, error: '', result: null })
     try {
-      const resp = await fetch(`${API_BASE}/api/gloda/unsolicited-range`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          account,
-          fromDate: new Date(fromDate).toISOString(),
-          toDate: new Date(toDate + 'T23:59:59').toISOString(),
-          hints,
-        }),
+      const data = await sendRuntimeMessage({
+        type: 'screen-range',
+        account,
+        fromDate: new Date(fromDate).toISOString(),
+        toDate: new Date(toDate + 'T23:59:59').toISOString(),
       })
-      const data = await resp.json()
-      if (!data.success) throw new Error(data.error)
+      if (!data?.success) throw new Error(data?.error || 'Screening failed')
       const preChecked = new Set(
         (data.messages || []).reduce((acc, m, i) => { if (m.unsolicited) acc.push(i); return acc; }, [])
       )
@@ -140,13 +120,11 @@ export default function ActionsTab() {
 
     setDeleteState({ isLoading: true, error: '', result: null })
     try {
-      const runtimeApi = globalThis.messenger?.runtime || globalThis.browser?.runtime
-      if (!runtimeApi?.sendMessage) throw new Error('Thunderbird runtime messaging API is unavailable')
-
-      const result = await runtimeApi.sendMessage({
-        type: 'delete-messages',
-        messages: toDelete.map((m) => ({ subject: m.subject, date: m.date })),
+      const result = await sendRuntimeMessage({
+        type: 'delete-by-ids',
+        ids: toDelete.map((m) => m.id),
       })
+      if (!result?.success) throw new Error(result?.error || 'Delete failed')
 
       const remaining = messages.filter((_, i) => !checked.has(i))
       setChecked(new Set())
@@ -165,68 +143,19 @@ export default function ActionsTab() {
     }
   }
 
-  const handleVaultSave = async () => {
-    setVaultState({ isLoading: true, error: '', result: null })
+  const handleUpload = async () => {
+    setUploadState({ isLoading: true, error: '', result: null })
     try {
-      const runtimeApi = globalThis.messenger?.runtime || globalThis.browser?.runtime
-      if (!runtimeApi?.sendMessage) throw new Error('Thunderbird runtime messaging API is unavailable')
-
-      const result = await runtimeApi.sendMessage({
-        type: 'download-emails-range',
-        account: vaultAccount,
-        fromDate: new Date(vaultFrom).toISOString(),
-        toDate: new Date(vaultTo + 'T23:59:59').toISOString(),
+      const result = await sendRuntimeMessage({
+        type: 'upload-range',
+        account: uploadAccount,
+        fromDate: new Date(uploadFrom).toISOString(),
+        toDate: new Date(uploadTo + 'T23:59:59').toISOString(),
       })
-
       if (result?.error) throw new Error(result.error)
-      setVaultState({ isLoading: false, error: '', result })
+      setUploadState({ isLoading: false, error: '', result })
     } catch (err) {
-      setVaultState({ isLoading: false, error: err.message || String(err), result: null })
-    }
-  }
-
-  const handleProcessAttachments = async () => {
-    setAttBatchState({ status: 'starting', jobId: null, total: 0, items: [], copied: 0, skipped: 0, failed: 0, error: '' })
-    try {
-      await ensureWsConnected((msg) => {
-        if (!msg || typeof msg !== 'object') return
-        if (msg.type === 'attachment-batch-start') {
-          setAttBatchState((prev) => ({ ...prev, status: 'running', total: msg.total }))
-        } else if (msg.type === 'attachment-batch-progress') {
-          setAttBatchState((prev) => ({
-            ...prev,
-            items: [...prev.items, { fileName: msg.fileName, result: msg.result, error: msg.error }],
-          }))
-        } else if (msg.type === 'attachment-batch-complete') {
-          setAttBatchState((prev) => ({
-            ...prev,
-            status: 'complete',
-            copied: Number(msg.copied || 0),
-            skipped: Number(msg.skipped || 0),
-            failed: Number(msg.failed || 0),
-          }))
-        }
-      })
-
-      const resp = await fetch(`${API_BASE}/api/docling/process-vault-attachments`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          accountEmail: attAccount,
-          fromDate: new Date(attFrom).toISOString(),
-          toDate: new Date(attTo + 'T23:59:59').toISOString(),
-        }),
-      })
-      const data = await resp.json()
-      if (!data.success) throw new Error(data.error)
-
-      if (data.total === 0) {
-        setAttBatchState((prev) => ({ ...prev, status: 'complete', total: 0, copied: 0, skipped: 0, failed: 0 }))
-      } else {
-        setAttBatchState((prev) => ({ ...prev, jobId: data.jobId, total: data.total }))
-      }
-    } catch (err) {
-      setAttBatchState({ status: 'error', jobId: null, total: 0, items: [], copied: 0, skipped: 0, failed: 0, error: err.message || String(err) })
+      setUploadState({ isLoading: false, error: err.message || String(err), result: null })
     }
   }
 
@@ -264,7 +193,7 @@ export default function ActionsTab() {
         <section className="rounded-md border border-gray-200 p-3">
           <h2 className="mb-1 text-base font-semibold text-gray-900">Unsolicited Email Hints</h2>
           <p className="mb-3 text-xs text-gray-500">
-            Add hints to guide the AI when classifying unsolicited emails. These are included in every screening prompt.
+            Add hints to guide the AI when classifying unsolicited emails. These are included in every screening request.
           </p>
           <div className="flex flex-col gap-2">
             {hints.length === 0 && (
@@ -302,7 +231,7 @@ export default function ActionsTab() {
         <section className="rounded-md border border-gray-200 p-3">
           <h2 className="mb-3 text-base font-semibold text-gray-900">Historic Email Screening</h2>
           <p className="mb-3 text-xs text-gray-500">
-            Select an account and date range to scan for unsolicited emails. Results will be pre-selected for deletion — review and confirm.
+            Select an account and date range to scan the inbox for unsolicited emails. Results will be pre-selected for deletion — review and confirm.
           </p>
 
           {accountsError ? (
@@ -376,9 +305,7 @@ export default function ActionsTab() {
             )}
             {deleteState.result && (
               <div className="mb-2 rounded-md bg-green-50 px-3 py-2 text-xs text-green-700">
-                Deleted {deleteState.result.deleted?.length ?? 0} message(s)
-                {deleteState.result.notFound?.length > 0 && ` · ${deleteState.result.notFound.length} not found`}
-                {deleteState.result.errors?.length > 0 && ` · ${deleteState.result.errors.length} error(s)`}
+                Moved {deleteState.result.deleted ?? 0} message(s) to Trash
               </div>
             )}
 
@@ -417,11 +344,11 @@ export default function ActionsTab() {
           </section>
         )}
 
-        {/* Save to Document Vault */}
+        {/* Upload to Server */}
         <section className="rounded-md border border-gray-200 p-3">
-          <h2 className="mb-3 text-base font-semibold text-gray-900">Save to Document Vault</h2>
+          <h2 className="mb-3 text-base font-semibold text-gray-900">Upload to Server</h2>
           <p className="mb-3 text-xs text-gray-500">
-            Download emails from a date range into the document vault. Any previously saved emails in this range will be overwritten.
+            Upload inbox and sent emails from a date range to the emailworker server. Any previously uploaded emails in this range will be overwritten.
           </p>
 
           {accountsError ? (
@@ -430,108 +357,28 @@ export default function ActionsTab() {
             <div className="flex flex-col gap-3">
               <div className="flex flex-wrap gap-3 items-end">
                 <div className="flex flex-col gap-1 flex-1 min-w-[180px]">
-                  <label className="text-xs font-medium uppercase tracking-wide text-gray-500" htmlFor="vault-account">Account</label>
-                  {accountSelector('vault-account', vaultAccount, setVaultAccount)}
+                  <label className="text-xs font-medium uppercase tracking-wide text-gray-500" htmlFor="upload-account">Account</label>
+                  {accountSelector('upload-account', uploadAccount, setUploadAccount)}
                 </div>
-                {dateRangeFields('vault-from', vaultFrom, setVaultFrom, 'vault-to', vaultTo, setVaultTo)}
+                {dateRangeFields('upload-from', uploadFrom, setUploadFrom, 'upload-to', uploadTo, setUploadTo)}
               </div>
               <button
                 type="button"
                 className="flex w-fit items-center gap-2 rounded-md bg-blue-600 px-3 py-2 font-medium text-white disabled:opacity-50"
-                onClick={handleVaultSave}
-                disabled={vaultState.isLoading || !vaultAccount}
+                onClick={handleUpload}
+                disabled={uploadState.isLoading || !uploadAccount}
               >
-                {vaultState.isLoading ? <Loader2 size={14} className="animate-spin" /> : <HardDriveDownload size={14} />}
-                {vaultState.isLoading ? 'Saving…' : 'Save to Vault'}
+                {uploadState.isLoading ? <Loader2 size={14} className="animate-spin" /> : <HardDriveDownload size={14} />}
+                {uploadState.isLoading ? 'Uploading…' : 'Upload to Server'}
               </button>
 
-              {vaultState.error && (
-                <div className="rounded-md bg-red-50 px-3 py-2 text-xs text-red-700">{vaultState.error}</div>
+              {uploadState.error && (
+                <div className="rounded-md bg-red-50 px-3 py-2 text-xs text-red-700">{uploadState.error}</div>
               )}
-              {vaultState.result && (
+              {uploadState.result && (
                 <div className="rounded-md bg-green-50 px-3 py-2 text-xs text-green-700">
-                  Done — {vaultState.result.saved} saved, {vaultState.result.skipped} skipped, {vaultState.result.failed} failed
-                  {' '}(of {vaultState.result.total} total)
-                </div>
-              )}
-            </div>
-          )}
-        </section>
-
-        {/* Process Email Attachments */}
-        <section className="rounded-md border border-gray-200 p-3">
-          <h2 className="mb-3 text-base font-semibold text-gray-900">Process Email Attachments</h2>
-          <p className="mb-3 text-xs text-gray-500">
-            Scan saved vault emails for a date range and run PDF/Word attachments through the document pipeline.
-            Already-processed files are skipped automatically.
-          </p>
-
-          {accountsError ? (
-            <div className="rounded-md bg-red-50 px-3 py-2 text-red-700">{accountsError}</div>
-          ) : (
-            <div className="flex flex-col gap-3">
-              <div className="flex flex-wrap gap-3 items-end">
-                <div className="flex flex-col gap-1 flex-1 min-w-[180px]">
-                  <label className="text-xs font-medium uppercase tracking-wide text-gray-500" htmlFor="att-account">Account</label>
-                  {accountSelector('att-account', attAccount, setAttAccount)}
-                </div>
-                {dateRangeFields('att-from', attFrom, setAttFrom, 'att-to', attTo, setAttTo)}
-              </div>
-
-              <button
-                type="button"
-                className="flex w-fit items-center gap-2 rounded-md bg-indigo-600 px-3 py-2 font-medium text-white disabled:opacity-50"
-                onClick={handleProcessAttachments}
-                disabled={attBatchState.status === 'starting' || attBatchState.status === 'running' || !attAccount}
-              >
-                {attBatchState.status === 'starting' || attBatchState.status === 'running'
-                  ? <Loader2 size={14} className="animate-spin" />
-                  : <Paperclip size={14} />}
-                {attBatchState.status === 'starting'
-                  ? 'Starting…'
-                  : attBatchState.status === 'running'
-                    ? `Processing ${attBatchState.items.length} of ${attBatchState.total}…`
-                    : 'Process Attachments'}
-              </button>
-
-              {attBatchState.error && (
-                <div className="rounded-md bg-red-50 px-3 py-2 text-xs text-red-700">{attBatchState.error}</div>
-              )}
-
-              {(attBatchState.status === 'complete' || attBatchState.status === 'running') && attBatchState.items.length === 0 && attBatchState.total === 0 && (
-                <div className="rounded-md bg-gray-50 px-3 py-2 text-xs text-gray-500">No eligible PDF or Word attachments found in this date range.</div>
-              )}
-
-              {attBatchState.status === 'complete' && attBatchState.total > 0 && (
-                <div className="rounded-md bg-green-50 px-3 py-2 text-xs text-green-700">
-                  Done — {attBatchState.copied} copied, {attBatchState.skipped} skipped, {attBatchState.failed} failed
-                </div>
-              )}
-
-              {attBatchState.items.length > 0 && (
-                <div className="max-h-56 overflow-y-auto divide-y divide-gray-100 rounded-md border border-gray-200 text-xs">
-                  {attBatchState.items.map((item, i) => (
-                    <div
-                      key={i}
-                      className={`flex items-start gap-2 px-3 py-2 ${
-                        item.error ? 'bg-red-50' : item.result?.skipped ? 'bg-gray-50' : 'bg-green-50'
-                      }`}
-                    >
-                      {item.error
-                        ? <AlertCircle size={12} className="mt-0.5 shrink-0 text-red-500" />
-                        : item.result?.skipped
-                          ? <MinusCircle size={12} className="mt-0.5 shrink-0 text-gray-400" />
-                          : <CheckCircle2 size={12} className="mt-0.5 shrink-0 text-green-600" />}
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate font-medium text-gray-700">{item.fileName}</div>
-                        {item.error && <div className="text-red-600 break-words">{item.error}</div>}
-                        {!item.error && item.result?.skipped && <div className="text-gray-400">Already processed — skipped</div>}
-                        {!item.error && !item.result?.skipped && item.result?.rawFileName && (
-                          <div className="truncate text-green-700">→ {item.result.rawFileName}</div>
-                        )}
-                      </div>
-                    </div>
-                  ))}
+                  Done — {uploadState.result.saved} saved, {uploadState.result.skipped} skipped, {uploadState.result.failed} failed
+                  {' '}(of {uploadState.result.total} total)
                 </div>
               )}
             </div>
