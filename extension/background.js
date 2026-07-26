@@ -82,8 +82,14 @@ async function serverPost(path, body) {
  * annotated array (same order) with an `unsolicited` boolean on each.
  */
 async function classifyRemote(emails, hints) {
-  const data = await serverPost('/api/classify', { emails, hints });
-  return Array.isArray(data.emails) ? data.emails : [];
+  // The server accepts at most 500 emails per request — chunk large batches.
+  const CHUNK = 400;
+  const annotated = [];
+  for (let i = 0; i < emails.length; i += CHUNK) {
+    const data = await serverPost('/api/classify', { emails: emails.slice(i, i + CHUNK), hints });
+    annotated.push(...(Array.isArray(data.emails) ? data.emails : []));
+  }
+  return annotated;
 }
 
 /**
