@@ -6,6 +6,7 @@ const { buildBaseRoutes } = require('./routes/baseRoutes');
 const { buildTopicsRoutes } = require('./routes/topicsRoutes');
 const { buildAgentRoutes } = require('./routes/agentRoutes');
 const { buildGlodaRoutes } = require('./routes/glodaRoutes');
+const { buildDoclingRoutes } = require('./routes/doclingRoutes');
 const { createSocketHandler } = require('./ws/socketHandler');
 
 function startServer() {
@@ -19,6 +20,7 @@ function startServer() {
   app.use(buildTopicsRoutes());
   app.use(buildAgentRoutes());
   app.use(buildGlodaRoutes());
+  app.use(buildDoclingRoutes());
 
   const server = app.listen(PORT, () => {
     console.log(`Local app listening on http://127.0.0.1:${PORT}`);

@@ -1,11 +1,9 @@
 import { useState } from 'react'
-import { MessageCircle, Vault, BookOpen, Link2, Settings, Bug, Mail } from 'lucide-react'
+import { MessageCircle, Settings, Bug, Mail, Zap } from 'lucide-react'
 
 // Tab components
 import AskTab from './tabs/AskTab'
-import VaultTab from './tabs/VaultTab'
-import TopicsTab from './tabs/TopicsTab'
-import ConnectTab from './tabs/ConnectTab'
+import ActionsTab from './tabs/ActionsTab'
 import SettingsTab from './tabs/SettingsTab'
 import DebugTab from './tabs/DebugTab'
 import SetlTab from './tabs/SetlTab'
@@ -15,9 +13,7 @@ export default function App() {
 
   const tabs = [
     { id: 'ask', label: 'Ask', icon: MessageCircle, component: AskTab },
-    { id: 'vault', label: 'Vault', icon: Vault, component: VaultTab },
-    { id: 'topics', label: 'Topics', icon: BookOpen, component: TopicsTab },
-    { id: 'connect', label: 'Connect', icon: Link2, component: ConnectTab },
+    { id: 'actions', label: 'Actions', icon: Zap, component: ActionsTab },
     { id: 'settings', label: 'Settings', icon: Settings, component: SettingsTab },
     { id: 'debug', label: 'Debug', icon: Bug, component: DebugTab },
     { id: 'setl', label: 'SETL', icon: Mail, component: SetlTab },

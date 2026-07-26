@@ -7,8 +7,15 @@ const GLODA_FILENAME = 'global-messages-db.sqlite';
 const RESULT_LIMIT = 50;
 
 function findGlodaDb() {
-  const base = path.join(os.homedir(), 'Library', 'Thunderbird', 'Profiles');
-  if (!fs.existsSync(base)) {
+  const candidates = process.platform === 'win32'
+    ? [path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Thunderbird', 'Profiles')]
+    : [
+        path.join(os.homedir(), 'Library', 'Thunderbird', 'Profiles'), // macOS
+        path.join(os.homedir(), '.thunderbird'),                        // Linux
+      ];
+
+  const base = candidates.find((p) => fs.existsSync(p));
+  if (!base) {
     throw new Error('Thunderbird profiles directory not found');
   }
   const profiles = fs.readdirSync(base);

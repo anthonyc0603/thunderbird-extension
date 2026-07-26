@@ -358,6 +358,10 @@ messenger.runtime.onMessage.addListener((message) => {
     return downloadAllAccountEmails(message.account || '');
   }
 
+  if (message.type === 'download-emails-range') {
+    return downloadAccountEmailsInRange(message.account || '', message.fromDate, message.toDate);
+  }
+
   return undefined;
 });
 
@@ -469,6 +473,8 @@ async function buildEmailPayload(msg) {
   const thunderbirdId = msg.id;
   let body = '';
   const attachmentMeta = [];
+  let inReplyTo = '';
+  let references = '';
 
   try {
     const full = await messenger.messages.getFull(msg.id);
@@ -486,7 +492,22 @@ async function buildEmailPayload(msg) {
     if (hdrs.bcc?.[0]) bcc = hdrs.bcc[0];
     if (hdrs['message-id']?.[0]) messageId = hdrs['message-id'][0].trim();
     if (hdrs.date?.[0] && !date) date = hdrs.date[0];
+    if (hdrs['in-reply-to']?.[0]) inReplyTo = hdrs['in-reply-to'][0].trim();
+    if (hdrs['references']?.[0]) references = hdrs['references'][0].trim();
   } catch { /* fall back to message header values */ }
+
+  // Derive a thread ID: the root Message-ID of the thread.
+  // Use the first Message-ID in the References chain, falling back to
+  // In-Reply-To, then the email's own Message-ID.
+  const normalise = (id) => id ? id.replace(/^<|>$/g, '').trim() : '';
+  const threadId = (() => {
+    if (references) {
+      const ids = references.match(/<[^>]+>/g);
+      if (ids && ids.length > 0) return normalise(ids[0]);
+    }
+    if (inReplyTo) return normalise(inReplyTo);
+    return normalise(messageId);
+  })();
 
   const attachments = [];
   try {
@@ -513,7 +534,7 @@ async function buildEmailPayload(msg) {
   const finalAttachments = attachments.length > 0 ? attachments
     : attachmentMeta.map((a) => ({ name: a.name, contentType: a.contentType, dataBase64: null }));
 
-  return { thunderbirdId, messageId, from, to, cc, bcc, subject: msg.subject || '', date, body, attachments: finalAttachments };
+  return { thunderbirdId, messageId, threadId, inReplyTo, references, from, to, cc, bcc, subject: msg.subject || '', date, body, attachments: finalAttachments };
 }
 
 /**
@@ -606,8 +627,103 @@ async function downloadAllAccountEmails(accountEmail) {
 }
 
 /**
- * Collect all folders across all accounts (flat list).
+ * Download emails for an account within a date range and save to vault (overwriting existing).
  */
+async function downloadAccountEmailsInRange(accountEmail, fromDateStr, toDateStr) {
+  const BATCH = 20;
+  const fromDate = fromDateStr ? new Date(fromDateStr) : null;
+  const toDate = toDateStr ? new Date(toDateStr) : null;
+
+  if (!fromDate || isNaN(fromDate) || !toDate || isNaN(toDate)) {
+    return { error: 'Invalid fromDate or toDate', total: 0, saved: 0, skipped: 0, failed: 0 };
+  }
+
+  const accounts = await messenger.accounts.list();
+  const targetAccount = accounts.find((a) =>
+    (a.identities || []).some((id) => String(id.email || '').toLowerCase() === accountEmail.toLowerCase())
+  );
+
+  if (!targetAccount) {
+    return { error: `Account not found: ${accountEmail}`, total: 0, saved: 0, skipped: 0, failed: 0 };
+  }
+
+  const folders = [];
+  const seenIds = new Set();
+  function visitForRange(folder) {
+    const type = String(folder.type || '').toLowerCase();
+    const name = String(folder.name || '').toLowerCase();
+    const isInboxOrSent = type === 'inbox' || type === 'sent'
+      || (!type && (name === 'inbox' || name === 'sent'));
+    if (isInboxOrSent && !seenIds.has(folder.id)) {
+      seenIds.add(folder.id);
+      folders.push(folder);
+    }
+    for (const child of (folder.subFolders || [])) visitForRange(child);
+  }
+  for (const folder of (targetAccount.folders || [])) visitForRange(folder);
+
+  if (folders.length === 0) {
+    return { error: 'No inbox/sent folders found for this account', total: 0, saved: 0, skipped: 0, failed: 0 };
+  }
+
+  const folderById = new Map(folders.map((f) => [String(f.id), f]));
+
+  const allMessages = [];
+  for (const folder of folders) {
+    try {
+      const result = await getAllMessagesForQuery(
+        { folderId: folder.id, fromDate, toDate },
+        folderById,
+        Infinity,
+      );
+      allMessages.push(...result.messages);
+    } catch { /* skip inaccessible folder */ }
+  }
+
+  // Deduplicate by message id
+  const seen = new Set();
+  const unique = allMessages.filter((m) => {
+    const key = String(m.id);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+
+  let totalSaved = 0, totalSkipped = 0, totalFailed = 0;
+
+  for (let i = 0; i < unique.length; i += BATCH) {
+    const batch = unique.slice(i, i + BATCH);
+    const emailPayloads = [];
+
+    for (const msg of batch) {
+      try {
+        const payload = await buildEmailPayload(msg);
+        emailPayloads.push(payload);
+      } catch {
+        totalFailed += 1;
+      }
+    }
+
+    if (emailPayloads.length > 0) {
+      try {
+        const resp = await fetch('http://127.0.0.1:8787/api/saved-email/download', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ account: accountEmail, emails: emailPayloads, skipExisting: false }),
+        });
+        const result = await resp.json();
+        totalSaved += result.saved || 0;
+        totalSkipped += result.skipped || 0;
+        totalFailed += (result.failed || []).length;
+      } catch {
+        totalFailed += emailPayloads.length;
+      }
+    }
+  }
+
+  return { total: unique.length, saved: totalSaved, skipped: totalSkipped, failed: totalFailed };
+}
+
 async function collectAllFolders() {
   const all = [];
   const accounts = await messenger.accounts.list();
@@ -792,3 +908,80 @@ async function openEmailByMeta(subject, date) {
 }
 
 ensureCompanionSpace();
+
+/**
+ * Auto-delete unsolicited emails on receipt if the setting is enabled.
+ */
+if (messenger.messages?.onNewMailReceived) {
+  messenger.messages.onNewMailReceived.addListener(async (folder, messageList) => {
+    try {
+      const storage = messenger.storage?.local;
+      if (!storage) return;
+
+      const saved = await storage.get(['deleteUnsolicited', 'unsolicitedHints']);
+      const messages = Array.isArray(messageList?.messages) ? messageList.messages : [];
+      if (messages.length === 0) return;
+
+      const hints = Array.isArray(saved?.unsolicitedHints) ? saved.unsolicitedHints : [];
+
+      const payload = messages.map((m) => ({
+        subject: m.subject || '',
+        author: m.author || '',
+        date: m.date ? new Date(m.date).toISOString() : null,
+        folderName: folder?.name || '',
+      }));
+
+      const resp = await fetch('http://127.0.0.1:8787/api/classify/messages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messages: payload, hints }),
+      });
+
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (!data.success) return;
+
+      const unsolicitedIds = [];
+      const solicitedMessages = [];
+
+      (data.messages || []).forEach((m, i) => {
+        if (m.unsolicited) {
+          if (messages[i]?.id != null) unsolicitedIds.push(messages[i].id);
+        } else {
+          if (messages[i]) solicitedMessages.push(messages[i]);
+        }
+      });
+
+      // Delete unsolicited if setting enabled
+      if (saved?.deleteUnsolicited && unsolicitedIds.length > 0) {
+        await messenger.messages.delete(unsolicitedIds, false);
+        console.log(`Auto-deleted ${unsolicitedIds.length} unsolicited message(s) from ${folder?.name}`);
+      }
+
+      // Save solicited emails to vault
+      if (solicitedMessages.length > 0) {
+        // Determine account from folder
+        const accountEmail = folder?.accountId
+          ? await messenger.accounts.get(folder.accountId).then((a) => a?.identities?.[0]?.email || '').catch(() => '')
+          : '';
+
+        if (accountEmail) {
+          const emailPayloads = await Promise.all(
+            solicitedMessages.map((msg) => buildEmailPayload(msg).catch(() => null))
+          );
+          const valid = emailPayloads.filter(Boolean);
+          if (valid.length > 0) {
+            await fetch('http://127.0.0.1:8787/api/saved-email/download', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ account: accountEmail, emails: valid, skipExisting: true }),
+            });
+            console.log(`Saved ${valid.length} solicited message(s) to vault for ${accountEmail}`);
+          }
+        }
+      }
+    } catch (error) {
+      console.error('onNewMailReceived: error', error);
+    }
+  });
+}

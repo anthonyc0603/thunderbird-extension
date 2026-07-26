@@ -16,8 +16,7 @@ async function createChatCompletion({ apiKey, model, messages, tools, temperatur
     body: JSON.stringify({
       model,
       messages,
-      tools,
-      tool_choice: 'auto',
+      ...(tools ? { tools, tool_choice: 'auto' } : {}),
       temperature
     })
   });

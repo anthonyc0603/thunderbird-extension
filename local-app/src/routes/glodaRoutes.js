@@ -2,7 +2,7 @@ const express = require('express');
 const fs = require('fs/promises');
 const path = require('path');
 const { glodaSearch, listGlodaAccounts, glodaMessagesSince, glodaMessagesInRange } = require('../services/glodaService');
-const { getLatestSavedEmail, getLatestSavedEmailDate, listSavedEmailAccounts, saveDownloadedEmails } = require('../services/savedEmailService');
+const { getLatestSavedEmail, getLatestSavedEmailDate, listSavedEmailAccounts, saveDownloadedEmails, purgeNonInboxSent, listEmailsWithAttachments } = require('../services/savedEmailService');
 const { classifyUnsolicited } = require('../services/unsolicitedService');
 const { buildIndex, searchIndex, indexStatus } = require('../services/vaultSearchService');
 const { runtime } = require('../runtime');
@@ -112,6 +112,57 @@ function buildGlodaRoutes() {
     }
   });
 
+  router.post('/api/classify/messages', async (req, res) => {
+    const messages = Array.isArray(req.body?.messages) ? req.body.messages : [];
+    if (messages.length === 0) {
+      return res.status(400).json({ success: false, error: 'No messages provided' });
+    }
+    const hints = Array.isArray(req.body?.hints) ? req.body.hints.map(String).filter(Boolean) : [];
+    try {
+      const apiKey = runtime.clientSettings.openrouterApiKey;
+      const annotated = await classifyUnsolicited(messages, apiKey, hints);
+      res.json({ success: true, messages: annotated });
+    } catch (error) {
+      res.status(500).json({ success: false, error: error.message });
+    }
+  });
+
+  router.post('/api/gloda/unsolicited-range', async (req, res) => {
+    const account = String(req.body?.account || '').trim();
+    if (!account) {
+      return res.status(400).json({ success: false, error: 'account is required' });
+    }
+    if (account.includes('/') || account.includes('..') || account.includes('\\')) {
+      return res.status(400).json({ success: false, error: 'Invalid account identifier' });
+    }
+    const fromDate = req.body?.fromDate ? new Date(req.body.fromDate) : null;
+    const toDate = req.body?.toDate ? new Date(req.body.toDate) : null;
+    if (!fromDate || isNaN(fromDate) || !toDate || isNaN(toDate)) {
+      return res.status(400).json({ success: false, error: 'Valid fromDate and toDate are required' });
+    }
+    if (fromDate >= toDate) {
+      return res.status(400).json({ success: false, error: 'fromDate must be before toDate' });
+    }
+    const hints = Array.isArray(req.body?.hints) ? req.body.hints.map(String).filter(Boolean) : [];
+    try {
+      const messages = glodaMessagesInRange(account, fromDate, toDate);
+      const apiKey = runtime.clientSettings.openrouterApiKey;
+      const annotated = await classifyUnsolicited(messages, apiKey, hints);
+      const unsolicited = annotated.filter((m) => m.unsolicited);
+      res.json({
+        success: true,
+        account,
+        fromDate: fromDate.toISOString(),
+        toDate: toDate.toISOString(),
+        total: messages.length,
+        unsolicitedCount: unsolicited.length,
+        messages: annotated,
+      });
+    } catch (error) {
+      res.status(500).json({ success: false, error: error.message });
+    }
+  });
+
   router.post('/api/gloda/unsolicited-month', async (req, res) => {
     const account = String(req.body?.account || '').trim();
     if (!account) {
@@ -141,6 +192,26 @@ function buildGlodaRoutes() {
         unsolicitedCount: unsolicited.length,
         messages: annotated,
       });
+    } catch (error) {
+      res.status(500).json({ success: false, error: error.message });
+    }
+  });
+
+  router.post('/api/vault/purge-non-inbox-sent', async (req, res) => {
+    const account = String(req.body?.account || '').trim();
+    if (!account) return res.status(400).json({ success: false, error: 'account is required' });
+    if (account.includes('/') || account.includes('..') || account.includes('\\')) {
+      return res.status(400).json({ success: false, error: 'Invalid account identifier' });
+    }
+    const fromDate = req.body?.fromDate ? new Date(req.body.fromDate) : null;
+    const toDate = req.body?.toDate ? new Date(req.body.toDate) : null;
+    if (!fromDate || isNaN(fromDate) || !toDate || isNaN(toDate)) {
+      return res.status(400).json({ success: false, error: 'Valid fromDate and toDate are required' });
+    }
+    const dryRun = req.body?.dryRun !== false; // default to dry run
+    try {
+      const result = await purgeNonInboxSent(account, fromDate, toDate, dryRun);
+      res.json({ success: true, ...result });
     } catch (error) {
       res.status(500).json({ success: false, error: error.message });
     }
@@ -192,6 +263,17 @@ function buildGlodaRoutes() {
       res.json({ success: true, record });
     } catch (error) {
       res.status(404).json({ success: false, error: error.message });
+    }
+  });
+
+  router.get('/api/vault/emails-with-attachments', async (req, res) => {
+    const account = String(req.query.account || '').trim();
+    if (!account) return res.status(400).json({ success: false, error: 'account is required' });
+    try {
+      const emails = await listEmailsWithAttachments(account, 10);
+      res.json({ success: true, emails });
+    } catch (error) {
+      res.status(500).json({ success: false, error: error.message });
     }
   });
 

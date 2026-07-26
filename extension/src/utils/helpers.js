@@ -1,4 +1,5 @@
 let ws = null
+let reconnectTimer = null
 const EMAIL_RESULT_LIMIT = 50
 
 function getBrowserStorageLocal() {
@@ -100,6 +101,17 @@ export async function ensureWsConnected(onMessage) {
       ws.onclose = () => {
         console.log('WebSocket disconnected')
         ws = null
+        // Auto-reconnect after 3 seconds and re-send settings
+        clearTimeout(reconnectTimer)
+        reconnectTimer = setTimeout(async () => {
+          try {
+            await ensureWsConnected()
+            await sendSettingsToServer()
+            console.log('WebSocket auto-reconnected and settings re-synced')
+          } catch {
+            // Will retry again on next close event
+          }
+        }, 3000)
       }
     } catch (error) {
       console.error('Failed to create WebSocket:', error)
@@ -140,14 +152,16 @@ export async function loadStoredSettings() {
     return { vaultDirectory: '', openrouterApiKey: '' }
   }
 
-  const saved = await storage.get(['vaultDirectory', 'openrouterApiKey'])
+  const saved = await storage.get(['vaultDirectory', 'openrouterApiKey', 'deleteUnsolicited', 'unsolicitedHints'])
   return {
     vaultDirectory: String(saved?.vaultDirectory || '').trim(),
     openrouterApiKey: String(saved?.openrouterApiKey || '').trim(),
+    deleteUnsolicited: Boolean(saved?.deleteUnsolicited),
+    unsolicitedHints: Array.isArray(saved?.unsolicitedHints) ? saved.unsolicitedHints : [],
   }
 }
 
-export async function saveStoredSettings({ vaultDirectory, openrouterApiKey }) {
+export async function saveStoredSettings({ vaultDirectory, openrouterApiKey, deleteUnsolicited, unsolicitedHints }) {
   const storage = getBrowserStorageLocal()
   if (!storage) {
     return
@@ -156,12 +170,14 @@ export async function saveStoredSettings({ vaultDirectory, openrouterApiKey }) {
   await storage.set({
     vaultDirectory: String(vaultDirectory || '').trim(),
     openrouterApiKey: String(openrouterApiKey || '').trim(),
+    deleteUnsolicited: Boolean(deleteUnsolicited),
+    unsolicitedHints: Array.isArray(unsolicitedHints) ? unsolicitedHints : [],
   })
 }
 
 export async function sendSettingsToServer() {
   if (!ws || ws.readyState !== WebSocket.OPEN) {
-    return false
+    throw new Error('WebSocket not connected')
   }
 
   const { vaultDirectory, openrouterApiKey } = await loadStoredSettings()
@@ -173,7 +189,6 @@ export async function sendSettingsToServer() {
   }
 
   ws.send(JSON.stringify(payload))
-  return true
 }
 
 function escapeHtml(text) {

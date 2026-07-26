@@ -4,8 +4,10 @@ import { ensureWsConnected, loadStoredSettings, saveStoredSettings, sendSettings
 export default function SettingsTab() {
   const [vaultDirectory, setVaultDirectory] = useState('')
   const [apiKey, setApiKey] = useState('')
+  const [deleteUnsolicited, setDeleteUnsolicited] = useState(false)
   const [vaultStatus, setVaultStatus] = useState({ text: 'No vault directory selected', isError: false })
   const [apiStatus, setApiStatus] = useState({ text: 'No API key set', isError: false })
+  const [syncStatus, setSyncStatus] = useState({ text: 'Connecting…', state: 'pending' })
 
   useEffect(() => {
     const load = async () => {
@@ -14,6 +16,7 @@ export default function SettingsTab() {
 
         setVaultDirectory(saved.vaultDirectory)
         setApiKey(saved.openrouterApiKey)
+        setDeleteUnsolicited(saved.deleteUnsolicited)
 
         if (saved.vaultDirectory) {
           setVaultStatus({ text: `Vault directory: ${saved.vaultDirectory}`, isError: false })
@@ -26,6 +29,14 @@ export default function SettingsTab() {
         setVaultStatus({ text: `Failed to load saved vault directory: ${error.message}`, isError: true })
         setApiStatus({ text: `Failed to load API key: ${error.message}`, isError: true })
       }
+
+      try {
+        await ensureWsConnected()
+        await sendSettingsToServer()
+        setSyncStatus({ text: 'Connected and synced', state: 'ok' })
+      } catch (error) {
+        setSyncStatus({ text: `Connection failed: ${error.message || 'Could not reach local server'}`, state: 'error' })
+      }
     }
 
     load()
@@ -33,7 +44,7 @@ export default function SettingsTab() {
 
   const saveVault = async (value) => {
     try {
-      await saveStoredSettings({ vaultDirectory: value, openrouterApiKey: apiKey })
+      await saveStoredSettings({ vaultDirectory: value, openrouterApiKey: apiKey, deleteUnsolicited })
       await sendSettingsToServer()
 
       if (!value.trim()) {
@@ -49,7 +60,7 @@ export default function SettingsTab() {
 
   const saveApiKey = async (value) => {
     try {
-      await saveStoredSettings({ vaultDirectory, openrouterApiKey: value })
+      await saveStoredSettings({ vaultDirectory, openrouterApiKey: value, deleteUnsolicited })
       await sendSettingsToServer()
 
       if (!value.trim()) {
@@ -63,13 +74,23 @@ export default function SettingsTab() {
     }
   }
 
-  const connectAndSync = async () => {
+  const toggleDeleteUnsolicited = async (value) => {
+    setDeleteUnsolicited(value)
+    try {
+      await saveStoredSettings({ vaultDirectory, openrouterApiKey: apiKey, deleteUnsolicited: value })
+    } catch (error) {
+      console.error('Failed to save deleteUnsolicited setting:', error)
+    }
+  }
+
+  const reconnectAndSync = async () => {
+    setSyncStatus({ text: 'Connecting…', state: 'pending' })
     try {
       await ensureWsConnected()
       await sendSettingsToServer()
-      setVaultStatus((prev) => ({ ...prev, text: `${prev.text} (synced)` }))
+      setSyncStatus({ text: 'Connected and synced', state: 'ok' })
     } catch (error) {
-      setVaultStatus({ text: `Failed to sync settings over WebSocket: ${error.message}`, isError: true })
+      setSyncStatus({ text: `Connection failed: ${error.message || 'Could not reach local server'}`, state: 'error' })
     }
   }
 
@@ -134,14 +155,54 @@ export default function SettingsTab() {
         </section>
 
         <section className="rounded-md border border-gray-200 p-3">
-          <h2 className="mb-3 text-base font-semibold text-gray-900">Server Sync</h2>
-          <button
-            type="button"
-            className="rounded-md bg-blue-600 px-3 py-2 font-medium text-white"
-            onClick={connectAndSync}
+          <h2 className="mb-3 text-base font-semibold text-gray-900">Email Filtering</h2>
+          <label className="flex cursor-pointer items-center justify-between gap-3">
+            <span className="text-sm text-gray-700">
+              Delete Unsolicited Emails
+              <span className="ml-2 text-xs text-gray-400">(uses AI to classify incoming mail and move spam/marketing to Trash)</span>
+            </span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={deleteUnsolicited}
+              onClick={() => toggleDeleteUnsolicited(!deleteUnsolicited)}
+              className={`relative inline-flex h-6 w-11 flex-shrink-0 rounded-full border-2 border-transparent transition-colors focus:outline-none ${
+                deleteUnsolicited ? 'bg-blue-600' : 'bg-gray-200'
+              }`}
+            >
+              <span
+                className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                  deleteUnsolicited ? 'translate-x-5' : 'translate-x-0'
+                }`}
+              />
+            </button>
+          </label>
+          <p className={`mt-2 text-xs ${deleteUnsolicited ? 'text-blue-600' : 'text-gray-400'}`}>
+            {deleteUnsolicited ? '✓ Active — incoming unsolicited emails will be moved to Trash' : 'Off — no automatic deletion'}
+          </p>
+        </section>
+
+        <section className="rounded-md border border-gray-200 p-3">
+          <div
+            className={`rounded-md px-3 py-2 text-sm ${
+              syncStatus.state === 'ok'
+                ? 'bg-green-50 text-green-700'
+                : syncStatus.state === 'error'
+                  ? 'bg-red-50 text-red-700'
+                  : 'bg-yellow-50 text-yellow-700'
+            }`}
           >
-            Connect WebSocket and Sync Settings
-          </button>
+            {syncStatus.text}
+          </div>
+          {syncStatus.state === 'error' && (
+            <button
+              type="button"
+              className="mt-2 rounded-md bg-blue-600 px-3 py-2 font-medium text-white"
+              onClick={reconnectAndSync}
+            >
+              Retry Connection
+            </button>
+          )}
         </section>
       </div>
     </div>
